@@ -12,6 +12,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -26,6 +27,11 @@ const (
 	maxArchiveFiles = 1_000_000
 	maxArchiveBytes = int64(1 << 47) // 128 TiB safety ceiling for corrupt headers.
 )
+
+// taskArchiveBeforeOpenHook is an optional test hook invoked with the payload-relative
+// name of each regular file immediately before writeTaskArchivePackage opens it,
+// allowing deterministic TOCTOU regression tests (always nil in production).
+var taskArchiveBeforeOpenHook func(name string)
 
 type archiveFileMove struct {
 	Source   string `json:"source"`
@@ -255,8 +261,7 @@ func (s *taskArchiveFileStage) rollbackFiles() error {
 	}
 	defer root.Close()
 	var errs []error
-	for i := len(s.journal.Moves) - 1; i >= 0; i-- {
-		move := s.journal.Moves[i]
+	for _, move := range slices.Backward(s.journal.Moves) {
 		staged := filepath.Join(s.payload, move.Relative)
 		stagedRel, err := archiveRelUnder(dataDir, staged)
 		if err != nil {
@@ -383,8 +388,7 @@ func (s *taskArchiveRestoreFiles) rollback() error {
 		return nil
 	}
 	var errs []error
-	for i := len(s.moves) - 1; i >= 0; i-- {
-		move := s.moves[i]
+	for _, move := range slices.Backward(s.moves) {
 		if _, err := os.Lstat(move.Destination); os.IsNotExist(err) {
 			continue
 		} else if err != nil {
@@ -656,7 +660,31 @@ func stageTaskArchivePackageDelete(archivePath string, archiveID int64) (string,
 	return staged, false, nil
 }
 
-func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchiveSnapshot) (originalSize, compressedSize int64, checksum string, err error) {
+// Packing and extraction must count the same tar headers. Once a package
+// commits, the staged originals can be removed and only the archive remains.
+type taskArchiveBudget struct {
+	entriesLeft int
+	bytesLeft   int64
+}
+
+func newTaskArchiveBudget() taskArchiveBudget {
+	return taskArchiveBudget{entriesLeft: maxArchiveFiles, bytesLeft: maxArchiveBytes}
+}
+
+func (b *taskArchiveBudget) consume(size int64) error {
+	if b.entriesLeft <= 0 || size < 0 || size > b.bytesLeft {
+		return errors.New("task archive exceeds extraction safety limits")
+	}
+	b.entriesLeft--
+	b.bytesLeft -= size
+	return nil
+}
+
+func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchiveSnapshot) (int64, int64, string, error) {
+	return writeTaskArchivePackageWithBudget(path, payloadDir, snapshot, newTaskArchiveBudget())
+}
+
+func writeTaskArchivePackageWithBudget(path, payloadDir string, snapshot *pgdb.TaskArchiveSnapshot, budget taskArchiveBudget) (originalSize, compressedSize int64, checksum string, err error) {
 	if snapshot == nil {
 		return 0, 0, "", errors.New("nil task archive snapshot")
 	}
@@ -701,15 +729,24 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 	if err != nil {
 		return 0, 0, "", err
 	}
+	// Code running as the executor uid can keep a working directory inside the moved run
+	// directory and swap a directory for a symlink after it was listed. Walk and open
+	// through a root anchored at the payload so no lookup can leave it, and check that
+	// each opened file is the one the walk saw.
+	root, err := os.OpenRoot(payloadDir)
+	if err != nil {
+		return 0, 0, "", err
+	}
+	defer root.Close()
 	tarWriter := tar.NewWriter(encoder)
-	walkErr := filepath.WalkDir(payloadDir, func(current string, entry fs.DirEntry, walkErr error) error {
+	walkErr := walkTaskArchiveRoot(root, ".", func(relative string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		relative, err := filepath.Rel(payloadDir, current)
-		if err != nil || relative == "." {
-			return err
+		if relative == "." {
+			return nil
 		}
+		current := filepath.Join(payloadDir, filepath.FromSlash(relative))
 		info, err := entry.Info()
 		if err != nil {
 			return err
@@ -731,7 +768,10 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 		if err != nil {
 			return err
 		}
-		header.Name = filepath.ToSlash(relative)
+		header.Name = relative
+		if err := budget.consume(header.Size); err != nil {
+			return err
+		}
 		if err := tarWriter.WriteHeader(header); err != nil {
 			return err
 		}
@@ -739,8 +779,19 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 			return nil
 		}
 		originalSize += info.Size()
-		input, err := os.Open(current)
+		if taskArchiveBeforeOpenHook != nil {
+			taskArchiveBeforeOpenHook(relative)
+		}
+		input, err := root.Open(filepath.FromSlash(relative))
 		if err != nil {
+			return err
+		}
+		opened, err := input.Stat()
+		if err == nil && (!opened.Mode().IsRegular() || !os.SameFile(info, opened)) {
+			err = fmt.Errorf("task archive entry %s changed while it was packed", relative)
+		}
+		if err != nil {
+			_ = input.Close()
 			return err
 		}
 		_, copyErr := io.Copy(tarWriter, input)
@@ -781,6 +832,39 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 	return originalSize, compressedSize, checksum, nil
 }
 
+// walkTaskArchiveRoot walks dir inside root like fs.WalkDir, in lexical order, with
+// slash-separated names. It does not go through root.FS(), which refuses names that
+// are not valid UTF-8, so a run tree holding such a file can still be archived as
+// before. Entries come from ReadDir on a handle opened in root, so their FileInfo is
+// read relative to that handle, never through a path that could leave the root.
+func walkTaskArchiveRoot(root *os.Root, dir string, fn fs.WalkDirFunc) error {
+	handle, err := root.Open(filepath.FromSlash(dir))
+	if err != nil {
+		return fn(dir, nil, err)
+	}
+	entries, err := handle.ReadDir(-1)
+	_ = handle.Close()
+	if err != nil {
+		return fn(dir, nil, err)
+	}
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	for _, entry := range entries {
+		name := entry.Name()
+		if dir != "." {
+			name = dir + "/" + name
+		}
+		if err := fn(name, entry, nil); err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if err := walkTaskArchiveRoot(root, name, fn); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func extractTaskArchivePackage(path, expectedSHA, destination string) error {
 	file, err := os.Open(path)
 	if err != nil {
@@ -808,8 +892,7 @@ func extractTaskArchivePackage(path, expectedSHA, destination string) error {
 	if err := os.MkdirAll(destination, archiveDirMode); err != nil {
 		return err
 	}
-	var entries int
-	var total int64
+	budget := newTaskArchiveBudget()
 	for {
 		header, err := tarReader.Next()
 		if errors.Is(err, io.EOF) {
@@ -818,11 +901,9 @@ func extractTaskArchivePackage(path, expectedSHA, destination string) error {
 		if err != nil {
 			return err
 		}
-		entries++
-		if entries > maxArchiveFiles || header.Size < 0 || total+header.Size > maxArchiveBytes {
-			return errors.New("task archive exceeds extraction safety limits")
+		if err := budget.consume(header.Size); err != nil {
+			return err
 		}
-		total += header.Size
 		clean := filepath.Clean(filepath.FromSlash(header.Name))
 		if clean == "." || filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("unsafe task archive path %q", header.Name)

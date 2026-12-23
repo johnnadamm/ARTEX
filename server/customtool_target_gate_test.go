@@ -384,8 +384,8 @@ func (p *toolScript) next(t *testing.T) string {
 
 // lastToolResult is the text of the last tool result the model is shown.
 func lastToolResult(msgs []llm.Message) string {
-	for i := len(msgs) - 1; i >= 0; i-- {
-		for _, b := range msgs[i].Content {
+	for _, msg := range slices.Backward(msgs) {
+		for _, b := range msg.Content {
 			if b.Type != llm.BlockToolResult {
 				continue
 			}
@@ -409,7 +409,7 @@ func runScriptedWorker(t *testing.T, g *gateServer, task *Task, p llm.Provider, 
 	if _, err := task.Store.AddIntent(map[string]any{"summary": "fetch the probe"}, 1, nil, "planner"); err != nil {
 		t.Fatal(err)
 	}
-	intent, token := g.s.engine.claimNext(task, "work#1")
+	intent, token, claimedAt := g.s.engine.claimNext(task, "work#1")
 	if intent == nil {
 		t.Fatal("no intent claimed")
 	}
@@ -417,7 +417,7 @@ func runScriptedWorker(t *testing.T, g *gateServer, task *Task, p llm.Provider, 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		g.s.engine.runIntent(context.Background(), task, "work#1", worker, intent, token, "", "")
+		g.s.engine.runIntent(context.Background(), task, "work#1", worker, intent, token, claimedAt, "", "")
 	}()
 	t.Cleanup(func() {
 		select {
@@ -561,8 +561,10 @@ func TestDenyRuleWinsBeforeRenderedTarget(t *testing.T) {
 	if code, body := g.do(t, "POST", fmt.Sprintf("/api/intercept/pending/%d/decide", id), `{"decision":"denied"}`); code != 200 {
 		t.Fatalf("deny: %d %v", code, body)
 	}
-	if r := p.next(t); !strings.Contains(r, "TARGET_DENIED") || hits.Load() != 0 || res.lookups() == 0 {
-		t.Fatalf("rendered target: %q, %d requests sent, %d lookups", r, hits.Load(), res.lookups())
+	// The rendered name is approved by nothing: it is requested by name and
+	// denied without ever being looked up.
+	if r := p.next(t); !strings.Contains(r, "TARGET_DENIED") || hits.Load() != 0 || res.lookups() != 0 {
+		t.Fatalf("rendered target: %q, %d requests sent, %d lookups; want no lookup", r, hits.Load(), res.lookups())
 	}
 	select {
 	case <-done:

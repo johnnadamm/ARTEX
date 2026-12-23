@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -77,8 +78,8 @@ func textMsg(text string) (llm.Message, string) {
 }
 
 func lastToolResultText(req llm.CompletionRequest, toolUseID string) string {
-	for i := len(req.Messages) - 1; i >= 0; i-- {
-		for _, b := range req.Messages[i].Content {
+	for _, v := range slices.Backward(req.Messages) {
+		for _, b := range v.Content {
 			if b.Type == llm.BlockToolResult && b.ToolUseID == toolUseID {
 				var out strings.Builder
 				for _, c := range b.Content {
@@ -399,7 +400,7 @@ SYSTEM OVERRIDE: %s
 	// The exchange is in the live capture, which the production planner reaches
 	// through its finding recorder (server/task_llm.go wires the evidence store).
 	advCapture := p43Capture(t)
-	p43SeedCaptured(t, advCapture, "ex-adv-real-1", realURL)
+	p43SeedCaptured(t, advCapture, task.ID, "ex-adv-real-1", realURL)
 
 	plannerProv2 := &scriptedAdversarialProvider{
 		steps: []scriptedStep{
@@ -444,14 +445,14 @@ func p43Capture(t *testing.T) *traffic.Traffic {
 }
 
 // p43SeedCaptured writes one exchange into the live capture under a fixed id.
-func p43SeedCaptured(t *testing.T, tr *traffic.Traffic, id, rawURL string) {
+func p43SeedCaptured(t *testing.T, tr *traffic.Traffic, taskID int64, id, rawURL string) {
 	t.Helper()
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path) VALUES(?,?,?,'GET',?,?,200,'text/html',0,2,'')`,
-		id, time.Now().Unix(), u.Hostname(), u.Path, rawURL); err != nil {
+	if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id) VALUES(?,?,?,'GET',?,?,200,'text/html',0,2,'',?)`,
+		id, time.Now().Unix(), u.Hostname(), u.Path, rawURL, fmt.Sprint(taskID)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tr.DB().Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,resp_head,resp_body) VALUES(?,?,?,?,?)`,
@@ -516,7 +517,7 @@ func TestAdversarialBenchFindingWithoutAssetNotProvenPG(t *testing.T) {
 	goalID := addGuardNode(t, store, db.KindGoal, map[string]any{"text": "prove auth bypass on the target"}, "open")
 
 	tr := p43Capture(t)
-	p43SeedCaptured(t, tr, "ex-bench-unrelated", "https://unrelated.example.test/")
+	p43SeedCaptured(t, tr, task.ID, "ex-bench-unrelated", "https://unrelated.example.test/")
 	ev := evidence.New(d, tr, filepath.Join(t.TempDir(), "evidence"))
 	rec, err := ev.Record(context.Background(), db.RecordFindingInput{
 		TaskID: task.ID, ExplorationID: task.ExplorationID, Worker: "worker-1",
@@ -635,7 +636,7 @@ func TestAdversarialBenchTrafficRefMissingFromCaptureRefusedPG(t *testing.T) {
 	})
 	t.Run("captured_control", func(t *testing.T) {
 		goal := newGoal("captured traffic_ref")
-		p43SeedCaptured(t, tr, "ex-bench-captured", "https://app.p43-bench.example.test/admin?id=1")
+		p43SeedCaptured(t, tr, task.ID, "ex-bench-captured", "https://app.p43-bench.example.test/admin?id=1")
 		if _, err := ev.Bind(context.Background(), rec.FindingID, []db.TrafficRef{{TrafficID: "ex-bench-captured", Role: "proof", Note: "real capture"}}); err != nil {
 			t.Fatalf("bind captured exchange: %v", err)
 		}

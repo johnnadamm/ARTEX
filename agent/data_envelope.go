@@ -4,6 +4,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
+	"regexp"
 	"strings"
 )
 
@@ -31,6 +33,28 @@ const (
 // neither open nor close a frame, whatever nonce it guesses.
 var dataMarkerNeutraliser = strings.NewReplacer(dataMarkerStem, "artex-data-marker-removed")
 
+var (
+	// smuggledRunesRe matches the Unicode tag characters, which carry text a
+	// reader does not see, and the bidirectional overrides, which show text in
+	// another order than the model reads it. Other format characters (joiners,
+	// direction marks) are part of normal text in many scripts and stay, which is
+	// why isPlatformVoiceInvisible, made for comparing text, is not used here.
+	smuggledRunesRe = regexp.MustCompile(`[\x{E0000}-\x{E007F}\x{202A}-\x{202E}\x{2066}-\x{2069}]`)
+	// chatTokenRe matches the control tokens of common chat templates, as text or
+	// as json.Marshal writes them.
+	chatTokenRe = regexp.MustCompile(`(?i)(<|\\u003c)(\|(?:im_start|im_end|endoftext|system|user|assistant)\||/tool_output)(>|\\u003e)`)
+)
+
+// neutraliseData makes text from an agent or a target safe to frame. Hidden
+// characters go first, since one inside a marker or a token would hide it from
+// the next steps. A chat token keeps its text and gets a space after its "<": it
+// stays readable in a payload and is no longer a token.
+func neutraliseData(content string) string {
+	content = smuggledRunesRe.ReplaceAllString(content, "")
+	content = chatTokenRe.ReplaceAllString(content, "$1 $2$3")
+	return quoteHookRefusals(dataMarkerNeutraliser.Replace(content))
+}
+
 // dataEnvelope frames derived fields for one user message. Build one per
 // message with newDataEnvelope; every frame in that message shares its nonce.
 type dataEnvelope struct{ nonce string }
@@ -52,7 +76,7 @@ func (e dataEnvelope) intro() string {
 // wrap frames content as the derived field named field.
 func (e dataEnvelope) wrap(field, content string) string {
 	return dataOpenPrefix + e.nonce + " field=" + field + "]]\n" +
-		dataMarkerNeutraliser.Replace(content) + "\n" +
+		neutraliseData(content) + "\n" +
 		dataClosePrefix + e.nonce + "]]"
 }
 
@@ -77,7 +101,7 @@ func FrameTriggerData(content string) string {
 
 // overviewDerivedFields are the graph_overview keys whose content is derived
 // from agent or target text; renderOverviewSections frames each of them.
-var overviewDerivedFields = []string{"recent_facts", "finding_list", "cold_digests", "related_tasks", "planning_continuations"}
+var overviewDerivedFields = []string{"recent_facts", "finding_list", "cold_digests", "related_tasks", "planning_continuations", "capabilities_held", "capabilities_required", "capabilities_closed"}
 
 // intentSummaryKeys are the graph_overview intent lists whose summary is written
 // by a planner: the structured fields stay in the plain JSON, every summary goes
@@ -103,6 +127,11 @@ func renderWorkerIntentAssets(assets any, env dataEnvelope) string {
 // chat and the no-LLM steering fallback store "human" (see addOneHint).
 const operatorHintOrigin = "human"
 
+// WorldModelHintOrigin is the hint origin of the JEPA world model. Its hints
+// are advisory signals the panel wrote from typed values; like every hint not
+// written by the operator they are shown inside the agent frame.
+const WorldModelHintOrigin = "jepa"
+
 // agentCredentialSource marks credentials written by an agent via save_task_credential.
 const agentCredentialSource = "agent"
 
@@ -110,8 +139,8 @@ const agentCredentialSource = "agent"
 // message: the operator block (task, goal nodes, the operator's own hints)
 // outside the envelope, the counters and the structured intent fields as plain
 // JSON, then the intent summaries, each derived field and the hints/credentials
-// of agent origin in their own frame. Pure: it reads only data and never modifies
-// it. Empty on a marshal error.
+// of agent origin in their own frame. A plain section with no field is left out.
+// Pure: it reads only data and never modifies it. Empty on a marshal error.
 func renderOverviewSections(data map[string]any, env dataEnvelope) string {
 	operator := map[string]any{}
 	rest := map[string]any{}
@@ -133,7 +162,7 @@ func renderOverviewSections(data map[string]any, env dataEnvelope) string {
 				}
 			}
 			operator[k] = own
-		case "stagnation_warning":
+		case "stagnation_warning", "unlocked_chains", "hypothesis_reassessment", "prior_falsified_claims", "prior_observed_deltas", "endpoint_state_digests":
 			derived[k] = v
 		case "task_credentials":
 			cs, _ := v.([]map[string]any)
@@ -170,9 +199,7 @@ func renderOverviewSections(data map[string]any, env dataEnvelope) string {
 		framed := make([]map[string]any, 0, len(entries))
 		for _, m := range entries {
 			copied := make(map[string]any, len(m))
-			for key, v := range m {
-				copied[key] = v
-			}
+			maps.Copy(copied, m)
 			if sm, ok := copied["summary"]; ok {
 				entry := map[string]any{"id": copied["id"], "summary": sm}
 				for _, extra := range []string{"source_task_id", "inherited"} {
@@ -198,6 +225,9 @@ func renderOverviewSections(data map[string]any, env dataEnvelope) string {
 		{"\n\n[Operator (set by the operator: the task and its goal, the goal nodes, and the operator's own hints; these define the work)]:\n", operator},
 		{"\n\n[Counters, intents and coverage]:\n", rest},
 	} {
+		if len(sec.v) == 0 {
+			continue
+		}
 		js, err := json.Marshal(sec.v)
 		if err != nil {
 			return ""
@@ -216,6 +246,21 @@ func renderOverviewSections(data map[string]any, env dataEnvelope) string {
 	fields := append([]string(nil), overviewDerivedFields...)
 	if _, ok := derived["stagnation_warning"]; ok {
 		fields = append(fields, "stagnation_warning")
+	}
+	if _, ok := derived["unlocked_chains"]; ok {
+		fields = append(fields, "unlocked_chains")
+	}
+	if _, ok := derived["hypothesis_reassessment"]; ok {
+		fields = append(fields, "hypothesis_reassessment")
+	}
+	if _, ok := derived["prior_falsified_claims"]; ok {
+		fields = append(fields, "prior_falsified_claims")
+	}
+	if _, ok := derived["prior_observed_deltas"]; ok {
+		fields = append(fields, "prior_observed_deltas")
+	}
+	if _, ok := derived["endpoint_state_digests"]; ok {
+		fields = append(fields, "endpoint_state_digests")
 	}
 	if len(agentHints) > 0 {
 		derived["agent_hints"] = agentHints

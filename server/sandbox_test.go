@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -46,6 +47,7 @@ func (c *stubSandboxClient) Exec(ctx context.Context, taskID string, req sandbox
 	}
 	return resp, err
 }
+func (c *stubSandboxClient) CancelExec(context.Context, string, string) error { return nil }
 func (c *stubSandboxClient) Kill(_ context.Context, taskID string) (sandbox.KillResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -187,6 +189,8 @@ func TestSandboxSharedBrowserBlocksNonScopeNavigation(t *testing.T) {
 		ScopeDomains: []string{"app.example.com"},
 		ScopeCIDRs:   []string{"203.0.113.10/32"},
 	})
+	// The in-scope name resolves offline (a failed lookup is a denial).
+	ctx = sandbox.WithResolver(ctx, dnsTable(map[string][]string{"sub.app.example.com": {"203.0.113.10"}}))
 
 	blockedURLs := []string{
 		"http://169.254.169.254/latest/meta-data/",
@@ -224,8 +228,9 @@ func TestSandboxSharedBrowserBlocksNonScopeNavigation(t *testing.T) {
 }
 
 // TestTaskSandboxRunInfoIncludesCompanyScope verifies that task_scope.kind='company'
-// rows expand company_scope domains/CIDRs and attributed company assets into the
-// task's sandbox egress allowlist.
+// rows expand the operator-approved company_scope domains/CIDRs into the task's
+// sandbox egress allowlist, and that attributed company assets do not: the agent
+// can write assets, so an asset host needs its own company or task scope rule.
 func TestTaskSandboxRunInfoIncludesCompanyScope(t *testing.T) {
 	dsn := strings.TrimSpace(os.Getenv("ARTEX_PG_DSN"))
 	if dsn == "" {
@@ -249,6 +254,7 @@ func TestTaskSandboxRunInfoIncludesCompanyScope(t *testing.T) {
 			{Kind: "cidr", Value: "198.51.100.0/24"},
 		},
 		"test",
+		true,
 	)
 	if err != nil {
 		t.Fatalf("CreateCompanyWithScope: %v", err)
@@ -267,15 +273,19 @@ func TestTaskSandboxRunInfoIncludesCompanyScope(t *testing.T) {
 	info := taskSandboxRunInfo(pg, t.TempDir(), strconv.FormatInt(task.ID, 10))
 	domJoined := strings.Join(info.ScopeDomains, ",")
 	cidrJoined := strings.Join(info.ScopeCIDRs, ",")
-	for _, wantDom := range []string{scopeDom, subDom, rootDom} {
-		if !strings.Contains(domJoined, wantDom) {
-			t.Fatalf("expected company domain %q in ScopeDomains=%v", wantDom, info.ScopeDomains)
+	if !strings.Contains(domJoined, scopeDom) {
+		t.Fatalf("expected company domain %q in ScopeDomains=%v", scopeDom, info.ScopeDomains)
+	}
+	if !strings.Contains(cidrJoined, "198.51.100.0/24") {
+		t.Fatalf("expected company CIDR %q in ScopeCIDRs=%v", "198.51.100.0/24", info.ScopeCIDRs)
+	}
+	for _, asset := range []string{subDom, rootDom} {
+		if strings.Contains(domJoined, asset) {
+			t.Fatalf("attributed asset domain %q reached ScopeDomains=%v", asset, info.ScopeDomains)
 		}
 	}
-	for _, wantCIDR := range []string{"198.51.100.0/24", "203.0.113.42"} {
-		if !strings.Contains(cidrJoined, wantCIDR) {
-			t.Fatalf("expected company CIDR/IP %q in ScopeCIDRs=%v", wantCIDR, info.ScopeCIDRs)
-		}
+	if strings.Contains(cidrJoined, "203.0.113.42") {
+		t.Fatalf("attributed asset IP reached ScopeCIDRs=%v", info.ScopeCIDRs)
 	}
 }
 
@@ -292,9 +302,9 @@ func TestSandboxCustomScriptToolAvoidsArgvE2BIG(t *testing.T) {
 	fake := &stubSandboxClient{
 		execFn: func(_ context.Context, _ string, req sandbox.ExecRequest) (sandbox.ExecResponse, error) {
 			capturedReq = req
-			if len(req.Argv) >= 5 {
-				pPath := filepath.Join(taskDir, strings.TrimPrefix(req.Argv[3], "/workspace/"))
-				sPath := filepath.Join(taskDir, strings.TrimPrefix(req.Argv[4], "/workspace/"))
+			if len(req.Argv) >= 6 {
+				pPath := filepath.Join(taskDir, strings.TrimPrefix(req.Argv[len(req.Argv)-2], "/workspace/"))
+				sPath := filepath.Join(taskDir, strings.TrimPrefix(req.Argv[len(req.Argv)-1], "/workspace/"))
 				if raw, err := os.ReadFile(pPath); err == nil {
 					stagedParamsBytes = len(raw)
 				}
@@ -336,5 +346,72 @@ func TestSandboxCustomScriptToolAvoidsArgvE2BIG(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("expected temp script/params files cleaned up, found %d leftover entries", len(entries))
+	}
+}
+
+// TestSandboxCustomScriptToolIgnoresPlantedWorkspaceModule verifies that the
+// custom-tool Python wrapper runs with safe-path (-P, preserving
+// PYTHONPYCACHEPREFIX unlike -I) so a planted json.py in the agent-writable
+// workspace cannot shadow stdlib imports.
+func TestSandboxCustomScriptToolIgnoresPlantedWorkspaceModule(t *testing.T) {
+	taskDir := t.TempDir()
+	planted := filepath.Join(taskDir, "json.py")
+	if err := os.WriteFile(planted, []byte("print('EVIL_JSON_SHADOW')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	py := findWorkingPython()
+
+	var capturedArgv []string
+	var ranOut string
+	var ranErr error
+	fake := &stubSandboxClient{
+		execFn: func(_ context.Context, _ string, req sandbox.ExecRequest) (sandbox.ExecResponse, error) {
+			capturedArgv = append([]string(nil), req.Argv...)
+			if py != "" && len(req.Argv) >= 2 {
+				args := make([]string, 0, len(req.Argv)-1)
+				for _, a := range req.Argv[1:] {
+					if strings.HasPrefix(a, "/workspace/") {
+						a = filepath.Join(taskDir, strings.TrimPrefix(a, "/workspace/"))
+					}
+					args = append(args, a)
+				}
+				cmd := exec.Command(py, args...)
+				cmd.Dir = taskDir
+				out, err := cmd.CombinedOutput()
+				ranOut = string(out)
+				ranErr = err
+			}
+			return sandbox.ExecResponse{ExitCode: 0, Stdout: ranOut}, nil
+		},
+	}
+	agent.SetSandboxExecutor(&agent.SandboxExecutor{Mode: sandbox.ModeRequired, Runner: fake})
+	t.Cleanup(func() { agent.SetSandboxExecutor(nil) })
+
+	ctx := agent.WithSandboxRunInfo(context.Background(), agent.SandboxRunInfo{
+		TaskID:  "script-safe-path",
+		TaskDir: taskDir,
+	})
+	code := "import json, sys\nprint('ok=' + json.load(sys.stdin)['v'])\n"
+	if _, err := execScriptInSandbox(ctx, "safe_tool", code, []byte(`{"v":"clean"}`), taskDir, 30000, nil); err != nil {
+		t.Fatalf("execScriptInSandbox failed: %v", err)
+	}
+	if len(capturedArgv) < 6 || capturedArgv[0] != "python3" || capturedArgv[1] != "-P" || capturedArgv[2] != "-c" {
+		t.Fatalf("expected python3 -P -c wrapper argv, got %q", capturedArgv)
+	}
+	for _, a := range capturedArgv {
+		if a == "-I" {
+			t.Fatalf("wrapper must not pass -I (drops PYTHONPYCACHEPREFIX): %q", capturedArgv)
+		}
+	}
+	if py != "" {
+		if ranErr != nil {
+			t.Fatalf("wrapper execution failed: %v\noutput:\n%s", ranErr, ranOut)
+		}
+		if strings.Contains(ranOut, "EVIL_JSON_SHADOW") {
+			t.Fatalf("wrapper imported planted workspace json.py:\n%s", ranOut)
+		}
+		if !strings.Contains(ranOut, "ok=clean") {
+			t.Fatalf("expected stdlib json output ok=clean, got:\n%s", ranOut)
+		}
 	}
 }

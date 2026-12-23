@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/server/perm"
 )
 
 // Shared browser API (Function → Browser in the web UI).
@@ -20,12 +22,12 @@ import (
 //
 // All of them sit behind requireAuth like every other /api route.
 
-func (s *Server) registerSharedBrowserRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/browser/status", s.browserStatus)
-	mux.HandleFunc("GET /api/browser/stream", s.browserStream)
-	mux.HandleFunc("POST /api/browser/start", s.browserStart)
-	mux.HandleFunc("POST /api/browser/control", s.browserControl)
-	mux.HandleFunc("POST /api/browser/input", s.browserInput)
+func (s *Server) registerSharedBrowserRoutes(mux *apiMux) {
+	s.handle(mux, "GET /api/browser/status", perm.Authenticated, s.browserStatus)
+	s.handle(mux, "GET /api/browser/stream", perm.Authenticated, s.browserStream)
+	s.handle(mux, "POST /api/browser/start", perm.Authenticated, s.browserStart)
+	s.handle(mux, "POST /api/browser/control", perm.Authenticated, s.browserControl)
+	s.handle(mux, "POST /api/browser/input", perm.Authenticated, s.browserInput)
 }
 
 func (s *Server) browserStatus(w http.ResponseWriter, _ *http.Request) {
@@ -45,6 +47,7 @@ func (s *Server) browserStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scope := "operator"
+	taskID := ""
 	if r.Body != nil {
 		var req struct {
 			TaskID    int64  `json:"task_id"`
@@ -54,6 +57,7 @@ func (s *Server) browserStart(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case req.TaskID > 0:
 				scope = fmt.Sprintf("task-%d", req.TaskID)
+				taskID = fmt.Sprint(req.TaskID)
 			case strings.TrimSpace(req.SessionID) != "":
 				scope = "session-" + sanitizeProfileScope(req.SessionID)
 			}
@@ -72,7 +76,7 @@ func (s *Server) browserStart(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
-	if err := s.browser.Ensure(ctx, scope, proxy, caCertPath, ""); err != nil {
+	if err := s.browser.EnsureTask(ctx, scope, proxy, caCertPath, "", taskID); err != nil {
 		writeErr(w, 500, "start the shared browser: "+err.Error())
 		return
 	}
@@ -148,11 +152,11 @@ func (s *Server) browserStream(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "streaming unsupported")
 		return
 	}
-	tok := extractToken(r)
-	if !s.sessionOK(tok) {
-		writeErr(w, 401, "token is invalid or expired")
+	if _, ok := requestPrincipal(r); !ok {
+		writeErr(w, 401, "Unauthorized")
 		return
 	}
+	tok := extractToken(r) // checked again on every keep-alive
 	if s.browser == nil {
 		writeErr(w, 409, "the shared browser is turned off (opt-in via -shared-browser or ARTEX_SHARED_BROWSER=true)")
 		return

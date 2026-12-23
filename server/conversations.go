@@ -81,6 +81,7 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 		Title        string `json:"title"`
 		LLMProfileID *int64 `json:"llm_profile_id"`
 		TargetGate   bool   `json:"target_gate"` // approval gate for asset targets, opt-in
+		Turbo        *bool  `json:"turbo"`       // Turbo mode (default true when omitted)
 	}
 	if !decodeConversationRequest(w, r, &req) {
 		return
@@ -117,7 +118,8 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, fmt.Sprintf("Title must be at most %d characters", maxConversationTitleRunes))
 		return
 	}
-	c, err := pg.CreateConversationGated(req.AgentKey, title, req.LLMProfileID, req.TargetGate)
+	turbo := req.Turbo == nil || *req.Turbo
+	c, err := pg.CreateConversationWithOptions(req.AgentKey, title, req.LLMProfileID, req.TargetGate, turbo)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -181,12 +183,13 @@ func (s *Server) pgRenameConversation(w http.ResponseWriter, r *http.Request) {
 		Title      *string `json:"title"`
 		Pinned     *bool   `json:"pinned"`
 		TargetGate *bool   `json:"target_gate"`
+		Turbo      *bool   `json:"turbo"`
 	}
 	if !decodeConversationRequest(w, r, &req) {
 		return
 	}
-	if req.Title == nil && req.Pinned == nil && req.TargetGate == nil {
-		writeErr(w, 400, "Provide at least title, pinned or target_gate")
+	if req.Title == nil && req.Pinned == nil && req.TargetGate == nil && req.Turbo == nil {
+		writeErr(w, 400, "Provide at least title, pinned, target_gate or turbo")
 		return
 	}
 	if req.Title != nil {
@@ -201,7 +204,7 @@ func (s *Server) pgRenameConversation(w http.ResponseWriter, r *http.Request) {
 		}
 		req.Title = &title
 	}
-	updated, err := pg.UpdateConversation(c.ID, db.ConversationPatch{Title: req.Title, Pinned: req.Pinned, TargetGate: req.TargetGate})
+	updated, err := pg.UpdateConversation(c.ID, db.ConversationPatch{Title: req.Title, Pinned: req.Pinned, TargetGate: req.TargetGate, Turbo: req.Turbo})
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -496,7 +499,11 @@ func (s *Server) runConversation(c *db.Conversation, msg, busyKey string, userMe
 	if len(userMessage) == 1 {
 		ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: userMessage[0]})
 	}
-	go s.runConversationTurn(ctx, cancel, c, msg, busyKey)
+	s.conversationWG.Add(1)
+	go func() {
+		defer s.conversationWG.Done()
+		s.runConversationTurn(ctx, cancel, c, msg, busyKey)
+	}()
 }
 
 // runConversationSync runs ONE agent turn on a conversation and BLOCKS until the
@@ -509,6 +516,8 @@ func (s *Server) runConversationSync(c *db.Conversation, msg, busyKey string, so
 	// them as a server-owned value (never from tool arguments) so finding tools
 	// can scope writes to the originating task; no source task = no task context.
 	ctx = agent.WithSourceTasks(ctx, sourceTaskIDs)
+	s.conversationWG.Add(1)
+	defer s.conversationWG.Done()
 	s.runConversationTurn(ctx, cancel, c, msg, busyKey)
 }
 
@@ -565,6 +574,13 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 			if !started {
 				return
 			}
+			sandboxCtx, cleanup, err := s.retestSandboxContext(ctx, r)
+			if err != nil {
+				finishReason = err.Error()
+				return
+			}
+			ctx = sandboxCtx
+			defer cleanup()
 		}
 	}
 	if ctx.Err() != nil {
@@ -590,11 +606,18 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 		}
 	}
 	// Approval scope of this turn's tool calls for the target gate (chat and retester).
-	// The conversation's opt-in flag is the one read when the turn started: a
-	// switch through the API applies from the next turn.
+	// The conversation's target_gate opt-in is read when the turn started; Turbo is
+	// read live from the database so toggling Turbo in the header takes effect
+	// immediately even for an in-flight turn or waiting approval.
 	gate := c.TargetGate
-	gctx := intercept.WithTargetScope(ctx, intercept.TargetScope{ConversationID: c.ID, Enabled: func() bool { return gate },
-		WaitBound: intercept.DefaultTargetWaitBound, Interceptor: s.m.interceptor})
+	convID := c.ID
+	gctx := intercept.WithTargetScope(ctx, intercept.TargetScope{
+		ConversationID: c.ID,
+		Enabled:        func() bool { return gate },
+		Turbo:          func() bool { return pg.ConversationTurbo(convID) },
+		WaitBound:      intercept.DefaultTargetWaitBound,
+		Interceptor:    s.m.interceptor,
+	})
 	// On a manual stop ctx is cancelled; Chat already emits a clean "stopped by the user"
 	// step, so skip the raw-error entry — only surface genuine failures.
 	if _, err := ca.Chat(gctx, c.AgentKey, sessionID, msg, maxTurns, maxDuration, webSearch, emit); err != nil {

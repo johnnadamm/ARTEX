@@ -2,10 +2,13 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -26,11 +29,87 @@ func replaceHostCaseInsensitive(text, oldHost, newHost string) (string, bool) {
 	if oldHost == "" || newHost == "" || strings.EqualFold(oldHost, newHost) {
 		return text, false
 	}
-	re := regexp.MustCompile(`(?i)` + regexp.QuoteMeta(oldHost))
-	if !re.MatchString(text) {
+	matches := wholeHostMatches(text, oldHost)
+	if len(matches) == 0 {
 		return text, false
 	}
-	return re.ReplaceAllString(text, newHost), true
+	var b strings.Builder
+	last := 0
+	for _, m := range matches {
+		b.WriteString(text[last:m[0]])
+		b.WriteString(newHost)
+		last = m[1]
+	}
+	b.WriteString(text[last:])
+	return b.String(), true
+}
+
+// MentionsHost reports whether text names host as a whole host, or names a
+// subdomain of it.
+func MentionsHost(text, host string) bool {
+	return len(wholeHostMatches(text, host)) > 0
+}
+
+// A colon next to an IPv6 address continues it only when another group is on
+// the other side. In "2001:db8::1: scan" it is punctuation.
+var (
+	v6GroupBefore = regexp.MustCompile(`(?i)(?:^|[^0-9a-z_-])[0-9a-f]{1,4}:$`)
+	v6GroupAfter  = regexp.MustCompile(`(?i)^:[0-9a-f]{1,4}(?:[^0-9a-z_-]|$)`)
+)
+
+// v6GroupBeforeLen is the most v6GroupBefore can match: a boundary byte, four
+// digits and the colon. Matching the whole prefix would rescan it every time.
+const v6GroupBeforeLen = 6
+
+// wholeHostMatches returns the case-insensitive matches of host in text that
+// are a whole host: 10.0.0.1 must not match in 10.0.0.10, nor example.com in
+// notexample.com or example.com.evil.net. A subdomain (api.example.com)
+// matches, since it is under the host.
+func wholeHostMatches(text, host string) [][]int {
+	if host == "" {
+		return nil
+	}
+	re := regexp.MustCompile(`(?i)` + regexp.QuoteMeta(host))
+	// An IP has no subdomains, and in an IPv6 address a colon joins groups.
+	ip := net.ParseIP(host) != nil
+	v6 := ip && strings.Contains(host, ":")
+	var out [][]int
+	for from := 0; from < len(text); {
+		m := re.FindStringIndex(text[from:])
+		if m == nil {
+			break
+		}
+		start, end := from+m[0], from+m[1]
+		before, after := text[:start], text[end:]
+		// A rejected match can overlap a good one: test.test in test.test.test.
+		from = start + 1
+		if before != "" && (hostLabelByte(before[start-1]) || ip && before[start-1] == '.') || v6 && v6GroupBefore.MatchString(before[max(0, start-v6GroupBeforeLen):]) {
+			continue
+		}
+		if after != "" && (hostLabelByte(after[0]) || after[0] == '.' && len(after) > 1 && hostLabelByte(after[1])) || v6 && v6GroupAfter.MatchString(after) {
+			continue
+		}
+		out = append(out, []int{start, end})
+		from = end
+	}
+	return out
+}
+
+// retargetGoal rewrites oldHost to newHost in a task goal. When the goal
+// names neither host, it appends the new target. Both checks match whole
+// hosts only, so a goal naming 10.0.0.10 still gets the suffix for 10.0.0.1.
+func retargetGoal(goal, oldHost, newHost, newBaseURL string) string {
+	if updated, ok := replaceHostCaseInsensitive(goal, oldHost, newHost); ok {
+		return updated
+	}
+	if len(wholeHostMatches(goal, newHost)) > 0 {
+		return goal
+	}
+	return strings.TrimSpace(goal) + " [Target: " + strings.TrimSpace(newBaseURL) + "]"
+}
+
+func hostLabelByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_'
 }
 
 // RetargetTask updates tasks.goal, explorations.goal, open goal node payloads,
@@ -58,11 +137,12 @@ func (d *DB) RetargetTask(ctx context.Context, taskID int64, oldHost, newBaseURL
 	if err := tx.QueryRowContext(ctx, `SELECT exploration_id, goal FROM tasks WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, taskID).Scan(&expID, &curGoal); err != nil {
 		return nil, err
 	}
-
-	newGoal, replaced := replaceHostCaseInsensitive(curGoal, oldH, newH)
-	if !replaced && !strings.Contains(strings.ToLower(curGoal), newH) {
-		newGoal = strings.TrimSpace(curGoal) + " [Target: " + strings.TrimSpace(newBaseURL) + "]"
+	// Retargeting deletes task_scope rows: order it after Turbo decisions.
+	if err := lockTaskScopeDecisions(ctx, tx, taskID); err != nil {
+		return nil, err
 	}
+
+	newGoal := retargetGoal(curGoal, oldH, newH, newBaseURL)
 	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET goal=$1 WHERE id=$2`, newGoal, taskID); err != nil {
 		return nil, err
 	}
@@ -143,10 +223,11 @@ func (d *DB) RetargetTask(ctx context.Context, taskID int64, oldHost, newBaseURL
 		res.ConstraintsUpdated++
 	}
 
-	// Replace task_scope entries matching oldH with newH. A host scope row keeps
-	// its host in the domain column (value is only for icp/keyword rows), and the
-	// coverage queries match on domain.
-	delRes, err := tx.ExecContext(ctx, `DELETE FROM task_scope WHERE task_id=$1 AND kind IN ('root_domain','subdomain') AND LOWER(domain)=$2`, taskID, oldH)
+	// Replace hostname scope for oldH with newH. exact_host is part of that
+	// hostname scope: leaving it would keep the old name allowed after the
+	// sandbox reloads. Address rows are not hostname scope and may have been
+	// approved on their own, so they stay.
+	delRes, err := tx.ExecContext(ctx, `DELETE FROM task_scope WHERE task_id=$1 AND kind IN ('root_domain','subdomain','exact_host') AND LOWER(domain)=$2`, taskID, oldH)
 	if err != nil {
 		return nil, err
 	}
@@ -162,8 +243,54 @@ DO UPDATE SET approved_by_operator = TRUE, source = 'manual', expanded = FALSE`,
 	}
 	res.ScopesUpdated++
 
+	// An approval left open for the old host survives the scope delete. A later
+	// allow would pin that host again and, with the egress flag, write its
+	// scope back. Close those requests in this transaction so the approval
+	// cannot restore the retired host.
+	if err := closeRetiredTargetRequests(tx, taskID, oldH); err != nil {
+		return nil, err
+	}
+
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return res, nil
+}
+
+// closeRetiredTargetRequests system-denies pending target approvals whose host
+// is the one this retarget retires. A request for another host stays open.
+func closeRetiredTargetRequests(tx *sql.Tx, taskID int64, oldHost string) error {
+	rows, err := tx.Query(`SELECT id FROM intercept_pending
+WHERE COALESCE(task_id,'')=$1 AND status='pending' AND target_key IS NOT NULL
+  AND (
+    lower(COALESCE(audit->'targets'->0->>'host','')) = $2
+    OR lower(regexp_replace(COALESCE(target_key,''), ':[0-9]+$', '')) = $2
+  )
+ORDER BY id FOR UPDATE`, strconv.FormatInt(taskID, 10), oldHost)
+	if err != nil {
+		return err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	const reason = "the task was retargeted away from this host; the request was closed"
+	for _, id := range ids {
+		if err := systemDenyTargetRequest(tx, id, reason); err != nil {
+			return err
+		}
+	}
+	return nil
 }
