@@ -51,7 +51,8 @@ const T = (iso: string) => iso; // readability helper for timestamps
 // ── Tasks ──────────────────────────────────────────────────────────────────
 export const ACTIVE_TASK = "t-acme-web";
 
-export const tasks: Task[] = [
+// The demo tracks explicit Off separately from the API's public task shape.
+export const tasks: (Task & { target_gate_opt_out?: boolean })[] = [
   {
     id: "t-acme-web",
     name: "Acme external web & admin",
@@ -60,6 +61,9 @@ export const tasks: Task[] = [
     description: "External penetration of the Acme official site and admin (acme.com)",
     goal: "Gain admin access to acme.com and confirm user sensitive data can be read.",
     status: "running",
+    target_gate: true,
+    target_gate_opt_out: false,
+    turbo: false,
     created_at: T("2026-11-12T09:12:00Z"),
     created_unix: 1795079520,
     last_activity: T("2026-11-14T03:58:22Z"),
@@ -87,6 +91,9 @@ export const tasks: Task[] = [
     description: "Authorization bypass and injection testing on api.acme.com",
     goal: "Assess authorization bypass (IDOR) and injection risks on the api.acme.com order/user APIs.",
     status: "running",
+    target_gate: true,
+    target_gate_opt_out: false,
+    turbo: false,
     created_at: T("2026-11-13T14:05:00Z"),
     created_unix: 1795182900,
     last_activity: T("2026-11-14T03:40:10Z"),
@@ -114,6 +121,9 @@ export const tasks: Task[] = [
     description: "shop.acme.com payment and order flows",
     goal: "Assess authorization bypass, amount tampering and race condition risks on the payment and order APIs.",
     status: "paused",
+    target_gate: false,
+    target_gate_opt_out: true,
+    turbo: false,
     created_at: T("2026-11-10T08:30:00Z"),
     created_unix: 1794904200,
     last_activity: T("2026-11-11T18:40:10Z"),
@@ -140,6 +150,9 @@ export const tasks: Task[] = [
     description: "External attack surface reconnaissance (VPN / perimeter services)",
     goal: "Identify exploitable perimeter services exposed by acme.com.",
     status: "done",
+    target_gate: true,
+    target_gate_opt_out: false,
+    turbo: false,
     created_at: T("2026-11-06T08:00:00Z"),
     created_unix: 1794556800,
     completed_at: T("2026-11-08T22:11:00Z"),
@@ -3494,7 +3507,7 @@ export const tools: Tool[] = [
 // ── Settings ─────────────────────────────────────────────────────────────────
 export const settings: Settings = {
   traffic_capture: true,
-  agent_traffic_binding: false,
+  agent_traffic_binding: true,
   llm_record: false,
   web_search_enabled: true,
   web_search_backend: "ddgs",
@@ -3674,6 +3687,22 @@ interceptHistory.unshift({
   reason: "[model] Write the existing check conclusions into a local report without modifying business data.",
   created_at: T("2026-11-14T08:00:00Z"),
   decided_at: T("2026-11-14T08:00:02Z"),
+  conv_title: "",
+  conv_agent_key: "",
+  rule_name: "",
+});
+
+// A pending target-gate request, so the approval queue can offer the egress grant.
+interceptHistory.unshift({
+  id: 95,
+  task_id: "t-acme-web",
+  agent_name: "work#2",
+  tool_name: "WebFetch",
+  tool_input: { url: "https://app.example.com/" },
+  status: "pending",
+  decision_source: "target",
+  reason: "target app.example.com:443 is not approved",
+  created_at: T("2026-11-14T09:00:00Z"),
   conv_title: "",
   conv_agent_key: "",
   rule_name: "",
@@ -4267,7 +4296,9 @@ export const commandRecords = [
     exploration_id: 1,
     worker: "worker-2",
     tool: "bash",
-    command: JSON.stringify({ command: "ffuf -u https://api.acme.com/FUZZ -w common.txt -mc 200,401,403" }),
+    command: JSON.stringify({
+      command: "ffuf -u https://api.acme.com/FUZZ -w /opt/wordlists/common.txt -mc 200,401,403",
+    }),
     output: "v1       [Status: 200]\nhealth   [Status: 200]\norders   [Status: 401]\nadmin    [Status: 403]",
     is_error: false,
     created_at: T("2026-11-03T02:15:00Z"),
