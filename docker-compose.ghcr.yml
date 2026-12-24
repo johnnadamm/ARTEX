@@ -150,11 +150,8 @@ services:
     volumes:
       - ./data:/app/data
       - ./keys:/app/keys
-<<<<<<< HEAD
       - ./skills:/app/skills
-=======
     logging: *default-logging
->>>>>>> origin/main
     restart: unless-stopped
 
   artex-runner:
